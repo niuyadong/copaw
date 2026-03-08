@@ -24,6 +24,7 @@ _BUILTIN_SPECS: dict[str, tuple[str, str]] = {
     "qq": (".qq", "QQChannel"),
     "telegram": (".telegram", "TelegramChannel"),
     "console": (".console", "ConsoleChannel"),
+    "matrix": (".matrix", "MatrixChannel"),
     "voice": (".voice", "VoiceChannel"),
 }
 
