@@ -75,6 +75,14 @@ class ConsoleConfig(BaseChannelConfig):
     enabled: bool = True
 
 
+class MatrixConfig(BaseChannelConfig):
+    """Matrix channel configuration."""
+
+    homeserver: str = ""
+    user_id: str = ""
+    access_token: str = ""
+
+
 class VoiceChannelConfig(BaseChannelConfig):
     """Voice channel: Twilio ConversationRelay + Cloudflare Tunnel."""
 
@@ -101,6 +109,7 @@ class ChannelConfig(BaseModel):
     qq: QQConfig = QQConfig()
     telegram: TelegramConfig = TelegramConfig()
     console: ConsoleConfig = ConsoleConfig()
+    matrix: MatrixConfig = MatrixConfig()
     voice: VoiceChannelConfig = VoiceChannelConfig()
 
 

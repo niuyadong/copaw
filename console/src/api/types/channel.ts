@@ -44,6 +44,12 @@ export interface TelegramConfig extends BaseChannelConfig {
   show_typing?: boolean;
 }
 
+export interface MatrixConfig extends BaseChannelConfig {
+  homeserver: string;
+  user_id: string;
+  access_token: string;
+}
+
 export type ConsoleConfig = BaseChannelConfig;
 
 export interface VoiceChannelConfig extends BaseChannelConfig {
@@ -65,6 +71,7 @@ export interface ChannelConfig {
   feishu: FeishuConfig;
   qq: QQConfig;
   telegram: TelegramConfig;
+  matrix: MatrixConfig;
   console: ConsoleConfig;
   voice: VoiceChannelConfig;
 }
@@ -77,4 +84,5 @@ export type SingleChannelConfig =
   | QQConfig
   | ConsoleConfig
   | TelegramConfig
+  | MatrixConfig
   | VoiceChannelConfig;

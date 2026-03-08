@@ -19,6 +19,7 @@ const CHANNELS_WITH_ACCESS_CONTROL: ChannelKey[] = [
   "dingtalk",
   "discord",
   "feishu",
+  "matrix",
 ];
 
 interface ChannelDrawerProps {
@@ -43,6 +44,7 @@ const CHANNEL_DOC_URLS: Partial<Record<ChannelKey, string>> = {
   discord: "https://copaw.agentscope.io/docs/channels/#Discord",
   qq: "https://copaw.agentscope.io/docs/channels/#QQ",
   telegram: "https://copaw.agentscope.io/docs/channels/#Telegram",
+  matrix: "https://matrix.org/docs/guides/introduction",
 };
 const twilioConsoleUrl = "https://console.twilio.com";
 
@@ -106,6 +108,20 @@ export function ChannelDrawer({
   // Renders builtin channel-specific fields
   const renderBuiltinExtraFields = (key: ChannelKey) => {
     switch (key) {
+      case "matrix":
+        return (
+          <>
+            <Form.Item name="homeserver" label="Homeserver URL" rules={[{ required: true }]}>
+              <Input placeholder="https://matrix.org" />
+            </Form.Item>
+            <Form.Item name="user_id" label="User ID" rules={[{ required: true }]}>
+              <Input placeholder="@bot:matrix.org" />
+            </Form.Item>
+            <Form.Item name="access_token" label="Access Token" rules={[{ required: true }]}>
+              <Input.Password placeholder="syt_..." />
+            </Form.Item>
+          </>
+        );
       case "imessage":
         return (
           <>
