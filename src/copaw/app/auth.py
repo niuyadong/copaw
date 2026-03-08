@@ -270,6 +270,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if not path.startswith("/api/"):
             return await call_next(request)
 
+        # Allow localhost requests without auth (CLI runs locally)
+        client_host = request.client.host if request.client else ""
+        if client_host in ("127.0.0.1", "::1"):
+            return await call_next(request)
+
         token: Optional[str] = None
         auth_header = request.headers.get("Authorization", "")
         if auth_header.startswith("Bearer "):
