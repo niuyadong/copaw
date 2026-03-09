@@ -62,11 +62,21 @@ class DingTalkChannelHandler(dingtalk_stream.ChatbotHandler):
                 native,
             )
 
+    @staticmethod
+    def _get_filename_from_payload(payload: dict) -> Optional[str]:
+        """Extract original filename from DingTalk payload variants."""
+        return (
+            payload.get("fileName")
+            or payload.get("file_name")
+            or payload.get("name")
+        )
+
     def _fetch_download_url_and_content(
         self,
         download_code: str,
         robot_code: str,
         mapped: str,
+        filename: Optional[str] = None,
     ) -> Optional[Any]:
         """Fetch media by download_code; return Content to append or None."""
         hint = FILENAME_HINT_BY_MAPPED.get(mapped, DEFAULT_FILENAME_HINT)
@@ -75,12 +85,17 @@ class DingTalkChannelHandler(dingtalk_stream.ChatbotHandler):
                 self._download_url_fetcher(
                     download_code=download_code,
                     robot_code=robot_code,
+                    filename=filename,
                     filename_hint=hint,
                 ),
                 self._main_loop,
             )
             download_url = fut.result(timeout=15)
-            return dingtalk_content_from_type(mapped, download_url)
+            return dingtalk_content_from_type(
+                mapped,
+                download_url,
+                filename=filename,
+            )
         except Exception:
             return None
 
@@ -123,6 +138,7 @@ class DingTalkChannelHandler(dingtalk_stream.ChatbotHandler):
                 )
                 if not dl_code or not robot_code:
                     continue
+                item_filename = self._get_filename_from_payload(item)
                 mapped = type_mapping.get(
                     item.get("type", "file"),
                     item.get("type", "file"),
@@ -131,6 +147,7 @@ class DingTalkChannelHandler(dingtalk_stream.ChatbotHandler):
                     dl_code,
                     robot_code,
                     mapped,
+                    item_filename,
                 )
                 if part_content is not None:
                     content.append(part_content)
@@ -139,6 +156,7 @@ class DingTalkChannelHandler(dingtalk_stream.ChatbotHandler):
             if not content:
                 dl_code = c.get("downloadCode") or c.get("download_code")
                 if dl_code and robot_code:
+                    item_filename = self._get_filename_from_payload(c)
                     msgtype = (
                         (
                             msg_dict.get(
@@ -159,6 +177,7 @@ class DingTalkChannelHandler(dingtalk_stream.ChatbotHandler):
                         dl_code,
                         robot_code,
                         mapped,
+                        item_filename,
                     )
                     if part_content is not None:
                         content.append(part_content)
