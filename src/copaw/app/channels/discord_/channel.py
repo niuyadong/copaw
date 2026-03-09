@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 # pylint: disable=too-many-branches,too-many-statements
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ logger = logging.getLogger(__name__)
 class DiscordChannel(BaseChannel):
     channel = "discord"
     uses_manager_queue = True
+    _DISCORD_MAX_LEN = 2000
 
     def __init__(
         self,
@@ -281,6 +283,41 @@ class DiscordChannel(BaseChannel):
             return user.dm_channel or await user.create_dm()
         return None
 
+    @staticmethod
+    def _chunk_text(text: str, max_len: int = 2000) -> list[str]:
+        """Split *text* into chunks that fit Discord's message limit.
+
+        Splits at newline boundaries to preserve formatting.  If a single
+        line exceeds *max_len* it is hard-split at *max_len*.
+        """
+        if len(text) <= max_len:
+            return [text]
+
+        chunks: list[str] = []
+        current: list[str] = []
+        current_len = 0
+
+        for line in text.split("\n"):
+            line_with_nl = line + "\n"
+            # If adding this line would exceed the limit, flush.
+            if current and current_len + len(line_with_nl) > max_len:
+                chunks.append("".join(current).rstrip("\n"))
+                current = []
+                current_len = 0
+
+            # Single line exceeds max_len → hard-split.
+            if len(line_with_nl) > max_len:
+                for i in range(0, len(line), max_len):
+                    chunks.append(line[i : i + max_len])
+            else:
+                current.append(line_with_nl)
+                current_len += len(line_with_nl)
+
+        if current:
+            chunks.append("".join(current).rstrip("\n"))
+
+        return [c for c in chunks if c.strip()]
+
     async def send(
         self,
         to_handle: str,
@@ -297,6 +334,8 @@ class DiscordChannel(BaseChannel):
             1) meta["channel_id"]  -> send to that channel
             2) meta["user_id"]     -> DM that user (opens/uses DM channel)
         - If neither is provided, this raises ValueError.
+        - Messages exceeding 2000 chars are automatically split into
+            multiple messages at newline boundaries.
         """
         if not self.enabled:
             return
@@ -310,7 +349,8 @@ class DiscordChannel(BaseChannel):
                 "DiscordChannel.send requires meta['channel_id']"
                 " or meta['user_id']",
             )
-        await target.send(text)
+        for chunk in self._chunk_text(text, self._DISCORD_MAX_LEN):
+            await target.send(chunk)
 
     async def send_content_parts(
         self,
@@ -449,6 +489,43 @@ class DiscordChannel(BaseChannel):
         uid = getattr(request, "user_id", "")
         return sid or uid or ""
 
+    def get_debounce_key(self, payload: Any) -> str:
+        """Use fully resolved session_id as debounce key.
+
+        The default ``BaseChannel.get_debounce_key`` falls back to
+        ``sender_id`` for native dict payloads.  When the same Discord
+        user sends messages to multiple channels concurrently, this
+        causes ``ChannelManager`` to incorrectly merge them.  Using the
+        full session id (``discord:ch:<channel_id>`` or
+        ``discord:dm:<user_id>``) isolates each channel's debounce
+        bucket.
+        """
+        if isinstance(payload, dict):
+            meta = payload.get("meta") or {}
+            sender_id = payload.get("sender_id") or ""
+            return self.resolve_session_id(sender_id, meta)
+        return super().get_debounce_key(payload)
+
+    def merge_native_items(self, items: list[Any]) -> Any:
+        """Merge debounced native payloads while preserving Discord metadata."""
+        if not items:
+            return None
+        first = items[0] if isinstance(items[0], dict) else {}
+        merged_parts: list[Any] = []
+        merged_meta: dict[str, Any] = dict(first.get("meta") or {})
+        for it in items:
+            p = it if isinstance(it, dict) else {}
+            merged_parts.extend(p.get("content_parts") or [])
+            m = p.get("meta") or {}
+            if "message_id" in m:
+                merged_meta["message_id"] = m["message_id"]
+        return {
+            "channel_id": first.get("channel_id") or self.channel,
+            "sender_id": first.get("sender_id") or "",
+            "content_parts": merged_parts,
+            "meta": merged_meta,
+        }
+
     def build_agent_request_from_native(self, native_payload) -> Any:
         """Build AgentRequest from Discord dict (content_parts + meta)."""
         payload = native_payload if isinstance(native_payload, dict) else {}
@@ -473,7 +550,7 @@ class DiscordChannel(BaseChannel):
         return session_id
 
     def _route_from_handle(self, to_handle: str) -> dict:
-        # to_handle: discord:ch:<channel_id> 或 discord:dm:<user_id>
+        # to_handle: discord:ch:<channel_id> 鎴?discord:dm:<user_id>
         parts = (to_handle or "").split(":")
         if len(parts) >= 3 and parts[0] == "discord":
             kind, ident = parts[1], parts[2]
