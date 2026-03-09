@@ -7,6 +7,7 @@ with integrated tools, skills, and memory management.
 import asyncio
 import logging
 import os
+import ssl
 from typing import Any, List, Literal, Optional, Type
 
 from agentscope.agent import ReActAgent
@@ -50,6 +51,16 @@ logger = logging.getLogger(__name__)
 
 # Valid namesake strategies for tool registration
 NamesakeStrategy = Literal["override", "skip", "raise", "rename"]
+
+# Transient error keywords for retry logic
+TRANSIENT_ERROR_SUBSTRINGS = (
+    "timeout",
+    "connection",
+    "fetch failed",
+    "ssl",
+    "reset",
+    "refused",
+)
 
 
 def normalize_reasoning_tool_choice(
@@ -104,6 +115,11 @@ class CoPawAgent(ReActAgent):
         self._max_input_length = max_input_length
         self._mcp_clients = mcp_clients or []
         self._namesake_strategy = namesake_strategy
+
+        # Load configuration once and cache resilience settings
+        config = load_config()
+        self._llm_retries = config.llm.retries
+        self._llm_retry_delay = config.llm.retry_delay
 
         # Memory compaction threshold: configurable ratio of max_input_length
         self._memory_compact_threshold = int(
@@ -339,7 +355,7 @@ class CoPawAgent(ReActAgent):
         self,
         namesake_strategy: NamesakeStrategy = "skip",
     ) -> None:
-        """Register MCP clients on this agent's toolkit after construction.
+        """Register MCP clients on this agent's toolkit with retries.
 
         Args:
             namesake_strategy: Strategy to handle namesake tool functions.
@@ -347,58 +363,77 @@ class CoPawAgent(ReActAgent):
                 (default: "skip")
         """
         for i, client in enumerate(self._mcp_clients):
-            client_name = getattr(client, "name", repr(client))
-            try:
-                await self.toolkit.register_mcp_client(
-                    client,
-                    namesake_strategy=namesake_strategy,
-                )
-            except (ClosedResourceError, asyncio.CancelledError) as error:
-                if self._should_propagate_cancelled_error(error):
-                    raise
-                logger.warning(
-                    "MCP client '%s' session interrupted while listing tools; "
-                    "trying recovery",
-                    client_name,
-                )
-                recovered_client = await self._recover_mcp_client(client)
-                if recovered_client is not None:
-                    self._mcp_clients[i] = recovered_client
-                    try:
-                        await self.toolkit.register_mcp_client(
-                            recovered_client,
-                            namesake_strategy=namesake_strategy,
-                        )
-                        continue
-                    except asyncio.CancelledError as recover_error:
-                        if self._should_propagate_cancelled_error(
-                            recover_error,
-                        ):
-                            raise
-                        logger.warning(
-                            "MCP client '%s' registration cancelled after "
-                            "recovery, skipping",
-                            client_name,
-                        )
-                    except Exception as e:  # pylint: disable=broad-except
-                        logger.warning(
-                            "MCP client '%s' still unavailable after "
-                            "recovery, skipping: %s",
-                            client_name,
-                            e,
-                        )
-                else:
-                    logger.warning(
-                        "MCP client '%s' recovery failed, skipping",
-                        client_name,
+            client_name = getattr(client, "name", f"Client#{i}")
+            rebuild_info = getattr(client, "_copaw_rebuild_info", {})
+            max_retries = rebuild_info.get("retries", 3)
+            base_delay = rebuild_info.get("retry_delay", 1.0)
+
+            registered = False
+            for attempt in range(max_retries + 1):
+                try:
+                    await self.toolkit.register_mcp_client(
+                        client,
+                        namesake_strategy=namesake_strategy,
                     )
-            except Exception as e:  # pylint: disable=broad-except
-                logger.exception(
-                    "Unexpected error registering MCP client '%s': %s",
+                    registered = True
+                    if attempt > 0:
+                        logger.info(
+                            "MCP client '%s' registered successfully on "
+                            "attempt %d",
+                            client_name,
+                            attempt + 1,
+                        )
+                    break
+                except (ClosedResourceError, asyncio.CancelledError) as error:
+                    if self._should_propagate_cancelled_error(error):
+                        raise
+                    logger.warning(
+                        "MCP client '%s' session interrupted; trying recovery "
+                        "(attempt %d/%d)",
+                        client_name,
+                        attempt + 1,
+                        max_retries + 1,
+                    )
+                    client = await self._recover_mcp_client(client)
+                    if client is not None:
+                        self._mcp_clients[i] = client
+                    else:
+                        break  # Recovery failed
+                except Exception as e:  # pylint: disable=broad-except
+                    if self._is_transient_error(e) and attempt < max_retries:
+                        delay = base_delay * (2**attempt)
+                        logger.warning(
+                            "Transient error registering MCP client '%s': %s. "
+                            "Retrying in %.1fs... (attempt %d/%d)",
+                            client_name,
+                            self._get_safe_error_msg(e),
+                            delay,
+                            attempt + 1,
+                            max_retries + 1,
+                        )
+                        await asyncio.sleep(delay)
+                        # Try to recover/reconnect before next attempt
+                        recovered = await self._recover_mcp_client(client)
+                        if recovered:
+                            client = recovered
+                            self._mcp_clients[i] = client
+                        continue
+
+                    logger.warning(
+                        "Registration of MCP client '%s' failed after %d "
+                        "attempts: %s",
+                        client_name,
+                        attempt + 1,
+                        self._get_safe_error_msg(e),
+                    )
+                    break
+
+            if not registered:
+                logger.warning(
+                    "MCP client '%s' is unavailable and will be skipped for "
+                    "this query.",
                     client_name,
-                    e,
                 )
-                raise
 
     async def _recover_mcp_client(self, client: Any) -> Any | None:
         """Recover MCP client from broken session and return healthy client."""
@@ -511,17 +546,58 @@ class CoPawAgent(ReActAgent):
         except Exception:  # pylint: disable=broad-except
             return None
 
+    def _is_transient_error(self, error: Exception) -> bool:
+        """Check if exception is transient based on type or message."""
+        if isinstance(error, (ssl.SSLError, asyncio.TimeoutError)):
+            return True
+        err_msg = str(error).lower()
+        return any(term in err_msg for term in TRANSIENT_ERROR_SUBSTRINGS)
+
+    @staticmethod
+    def _get_safe_error_msg(error: Exception) -> str:
+        """Strip potentially sensitive data from error messages."""
+        err_msg = str(error)
+        # Avoid logging excessively long strings that might contain keys/tokens
+        if len(err_msg) > 200:
+            err_msg = err_msg[:200] + "..."
+        return f"[{type(error).__name__}] {err_msg}"
+
     async def _reasoning(
         self,
         tool_choice: Literal["auto", "none", "required"] | None = None,
     ) -> Msg:
-        """Ensure a stable default tool-choice behavior across providers."""
+        """Stable default tool-choice behavior with retries."""
         tool_choice = normalize_reasoning_tool_choice(
             tool_choice=tool_choice,
             has_tools=bool(self.toolkit.get_json_schemas()),
         )
 
-        return await super()._reasoning(tool_choice=tool_choice)
+        max_retries = self._llm_retries
+        base_delay = self._llm_retry_delay
+
+        for attempt in range(max_retries + 1):
+            try:
+                return await super()._reasoning(tool_choice=tool_choice)
+            except Exception as e:
+                if self._is_transient_error(e) and attempt < max_retries:
+                    delay = base_delay * (2**attempt)
+                    logger.warning(
+                        "LLM reasoning transient error (attempt %d/%d): %s. "
+                        "Retrying in %.1fs...",
+                        attempt + 1,
+                        max_retries + 1,
+                        self._get_safe_error_msg(e),
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+
+                logger.error(
+                    "LLM reasoning failed after %d attempts: %s",
+                    attempt + 1,
+                    self._get_safe_error_msg(e),
+                )
+                raise
 
     async def reply(
         self,
