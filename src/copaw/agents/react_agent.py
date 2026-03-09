@@ -50,6 +50,9 @@ logger = logging.getLogger(__name__)
 # Valid namesake strategies for tool registration
 NamesakeStrategy = Literal["override", "skip", "raise", "rename"]
 
+# Memory mark for tool-guard denied messages (reasoning + tool result)
+_TOOL_GUARD_DENIED_MARK = "tool_guard_denied"
+
 
 def normalize_reasoning_tool_choice(
     tool_choice: Literal["auto", "none", "required"] | None,
@@ -78,6 +81,7 @@ class CoPawAgent(ReActAgent):
         enable_memory_manager: bool = True,
         mcp_clients: Optional[List[Any]] = None,
         memory_manager: MemoryManager | None = None,
+        request_context: Optional[dict[str, str]] = None,
         max_iters: int = 50,
         max_input_length: int = 128 * 1024,  # 128K = 131072 tokens
         namesake_strategy: NamesakeStrategy = "skip",
@@ -100,6 +104,7 @@ class CoPawAgent(ReActAgent):
                 (default: "skip")
         """
         self._env_context = env_context
+        self._request_context = dict(request_context or {})
         self._max_input_length = max_input_length
         self._mcp_clients = mcp_clients or []
         self._namesake_strategy = namesake_strategy
@@ -274,7 +279,7 @@ class CoPawAgent(ReActAgent):
             logger.debug("Registered memory_search tool")
 
     def _register_hooks(self) -> None:
-        """Register pre-reasoning hooks for bootstrap and memory compaction."""
+        """Register pre-reasoning and pre-acting hooks."""
         # Bootstrap hook - checks BOOTSTRAP.md on first interaction
         config = load_config()
         bootstrap_hook = BootstrapHook(
@@ -491,6 +496,221 @@ class CoPawAgent(ReActAgent):
             return rebuilt_client
         except Exception:  # pylint: disable=broad-except
             return None
+
+    # ------------------------------------------------------------------
+    # Tool-guard: override _acting to check before execution
+    # ------------------------------------------------------------------
+
+    def _init_tool_guard(self) -> None:
+        """Lazy-init tool-guard components (called once on first _acting)."""
+        from copaw.security.tool_guard.engine import get_guard_engine
+        from copaw.security.tool_guard.hook import _resolve_guarded_tools
+        from copaw.app.approvals import get_approval_service
+
+        self._tool_guard_engine = get_guard_engine()
+        self._tool_guard_guarded_tools = _resolve_guarded_tools()
+        self._tool_guard_approval_service = get_approval_service()
+
+    def _should_guard_tool(self, tool_name: str) -> bool:
+        """Check if *tool_name* is in the guarded scope."""
+        if self._tool_guard_guarded_tools is None:
+            return True  # None means guard ALL tools
+        return tool_name in self._tool_guard_guarded_tools
+
+    def _should_require_approval(self) -> bool:
+        """True when the current session can use the /daemon approve flow.
+
+        Approval is requested as long as a ``session_id`` is available
+        so the runner can match the subsequent ``/daemon approve``
+        message to the correct pending record.
+        """
+        return bool(self._request_context.get("session_id"))
+
+    async def _acting(self, tool_call) -> dict | None:  # noqa: C901
+        """Override to intercept sensitive tool calls before execution.
+
+        1. Check for a one-shot pre-approval (from a prior
+           ``/daemon approve``). If found, skip the guard.
+        2. Run ToolGuardEngine on the tool parameters.
+        3. If findings exist and session supports approval, deny the
+           tool immediately and record a pending approval so the user
+           can type ``/daemon approve`` later.
+        4. If no guard needed, delegate to ``super()._acting``.
+        """
+        # Lazy initialise guard components
+        if not hasattr(self, "_tool_guard_engine"):
+            self._init_tool_guard()
+
+        tool_name: str = tool_call.get("name", "")
+        tool_input: dict = tool_call.get("input", {})
+
+        try:
+            if tool_name and self._should_guard_tool(tool_name):
+                # Check one-shot pre-approval from a previous
+                # ``/daemon approve`` command.
+                session_id = str(
+                    self._request_context.get("session_id") or "",
+                )
+                if session_id:
+                    consumed = await (
+                        self._tool_guard_approval_service.consume_approval(
+                            session_id,
+                            tool_name,
+                        )
+                    )
+                    if consumed:
+                        logger.info(
+                            "Tool guard: pre-approved call for '%s' "
+                            "(session %s), skipping guard",
+                            tool_name,
+                            session_id[:8],
+                        )
+                        # Clean up the previous denied messages
+                        # (reasoning + denied result + denial text)
+                        await self._cleanup_tool_guard_denied_messages(
+                            include_denial_response=True,
+                        )
+                        return await super()._acting(tool_call)
+
+                result = self._tool_guard_engine.guard(tool_name, tool_input)
+                if result is not None and result.findings:
+                    from copaw.security.tool_guard.hook import _log_findings
+
+                    _log_findings(tool_name, result)
+
+                    if self._should_require_approval():
+                        return await self._acting_with_approval(
+                            tool_call,
+                            tool_name,
+                            result,
+                        )
+        except Exception as exc:
+            # Never let guard failures disrupt the agent
+            logger.warning(
+                "Tool guard check encountered an error (non-blocking): %s",
+                exc,
+                exc_info=True,
+            )
+
+        return await super()._acting(tool_call)
+
+    async def _acting_with_approval(
+        self,
+        tool_call,
+        tool_name: str,
+        guard_result,
+    ) -> dict | None:
+        """Deny the tool call immediately and record a pending approval.
+
+        The agent loop continues with a "denied" tool result so the
+        LLM can inform the user about the risk.  The user can later
+        type ``/daemon approve`` to grant a one-shot approval; the
+        LLM will then re-call the tool and the guard check will be
+        skipped via ``consume_approval``.
+        """
+        from agentscope.message import ToolResultBlock
+        from copaw.security.tool_guard.approval import format_findings_summary
+
+        channel = str(self._request_context.get("channel") or "")
+
+        # Create the tool result message (same structure as parent _acting)
+        tool_res_msg = Msg(
+            "system",
+            [
+                ToolResultBlock(
+                    type="tool_result",
+                    id=tool_call["id"],
+                    name=tool_name,
+                    output=[],
+                ),
+            ],
+            "system",
+        )
+
+        # Mark the last assistant reasoning message (the denied tool_use)
+        # so it can be cleaned up later on approval or denial.
+        for msg, marks in reversed(self.memory.content):
+            if msg.role == "assistant":
+                if _TOOL_GUARD_DENIED_MARK not in marks:
+                    marks.append(_TOOL_GUARD_DENIED_MARK)
+                break
+
+        # Create pending approval record (stores tool_call for reference)
+        await self._tool_guard_approval_service.create_pending(
+            session_id=str(self._request_context.get("session_id") or ""),
+            user_id=str(self._request_context.get("user_id") or ""),
+            channel=channel,
+            tool_name=tool_name,
+            result=guard_result,
+            extra={"tool_call": tool_call},
+        )
+
+        # Format the denied tool result with risk details
+        findings_text = format_findings_summary(guard_result)
+        denied_text = (
+            f"⚠️ **Tool Guard: Risk Detected — execution denied**\n\n"
+            f"- Tool: `{tool_name}`\n"
+            f"- Max severity: `{guard_result.max_severity.value}`\n"
+            f"- Findings: `{guard_result.findings_count}`\n\n"
+            f"{findings_text}\n\n"
+            f"Type `/daemon approve` to allow execution, "
+            f"or send any other message to deny."
+        )
+        tool_res_msg.content[0]["output"] = [  # type: ignore[index]
+            {"type": "text", "text": denied_text},
+        ]
+
+        # last=True so the UI unlocks and the user can type.
+        await self.print(tool_res_msg, True)
+        # Add the denied tool result with the cleanup mark
+        await self.memory.add(
+            tool_res_msg,
+            marks=_TOOL_GUARD_DENIED_MARK,
+        )
+        return None
+
+    async def _cleanup_tool_guard_denied_messages(
+        self,
+        include_denial_response: bool = True,
+    ) -> None:
+        """Remove tool-guard denied messages from memory.
+
+        Finds messages marked with ``_TOOL_GUARD_DENIED_MARK`` and
+        removes them.  When *include_denial_response* is ``True``,
+        also removes the assistant message immediately following the
+        last marked message (the LLM's denial explanation).
+
+        Args:
+            include_denial_response: If ``True``, also remove the
+                assistant denial-text response that follows the
+                denied tool result.
+        """
+        ids_to_delete: list[str] = []
+        last_marked_idx = -1
+
+        for i, (msg, marks) in enumerate(self.memory.content):
+            if _TOOL_GUARD_DENIED_MARK in marks:
+                ids_to_delete.append(msg.id)
+                last_marked_idx = i
+
+        # Optionally remove the next assistant message after the last
+        # marked one (the LLM denial text, e.g. "The tool call has
+        # been denied...").
+        if (
+            include_denial_response
+            and last_marked_idx >= 0
+            and last_marked_idx + 1 < len(self.memory.content)
+        ):
+            next_msg, _ = self.memory.content[last_marked_idx + 1]
+            if next_msg.role == "assistant":
+                ids_to_delete.append(next_msg.id)
+
+        if ids_to_delete:
+            removed = await self.memory.delete(ids_to_delete)
+            logger.info(
+                "Tool guard: cleaned up %d denied message(s) from memory",
+                removed,
+            )
 
     async def _reasoning(
         self,
